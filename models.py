@@ -86,6 +86,10 @@ ROUTE: dict[Role, list[tuple[Provider, str]]] = {
     Role.REVIEW: [
         (Provider.GEMINI, "gemini-3-flash-preview"),
         (Provider.OPENROUTER, "openai/gpt-oss-120b:free"),
+        # Last-resort: Cerebras Llama 3.1 8B. Less capable for nuanced review,
+        # but reliably reachable when Gemini hits 10 RPM and OpenRouter is
+        # rate-limited upstream. Better an okay verdict than no verdict.
+        (Provider.CEREBRAS, "llama3.1-8b"),
     ],
     Role.RANK: [
         (Provider.GROQ, "llama-3.1-8b-instant"),
