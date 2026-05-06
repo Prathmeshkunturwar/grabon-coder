@@ -22,6 +22,10 @@ state_snapshots/
 eval_runs/
 *.log
 
+# D-drive workaround: keep heavy caches off C: (where space is tight)
+.pip-cache/
+.tmp/
+
 # Cloned target codebase (re-clone via setup script)
 httpx/
 
