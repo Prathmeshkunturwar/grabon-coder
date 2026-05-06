@@ -1,0 +1,24 @@
+# LangGraph state machine
+langgraph==0.2.74
+langchain-core==0.3.34
+
+# LLM providers (4, all free tier)
+google-generativeai==0.8.4   # Gemini Flash 2.0
+groq==0.15.0                 # Groq Llama 3.1 8B
+openai==1.61.1               # DeepSeek + Cerebras both expose OpenAI-compatible endpoints
+
+# Retrieval
+chromadb==0.5.23
+sentence-transformers==3.3.1
+
+# Verification
+ruff==0.9.4
+mypy==1.14.1
+pytest==8.3.4
+pytest-timeout==2.3.1
+
+# UI + utilities
+streamlit==1.41.1
+python-dotenv==1.0.1
+pydantic==2.10.5
+rich==13.9.4                 # pretty terminal logs during dev
