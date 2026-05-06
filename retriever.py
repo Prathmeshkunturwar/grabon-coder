@@ -14,12 +14,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
 
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 from indexer import COLLECTION, get_chroma_collection
 from models import Role, call_llm
+
+# Identifier-shaped tokens worth boosting (alphanumeric + underscore, len >= 4).
+# Common English words that look like identifiers but aren't useful for boosting.
+_STOPWORD_TOKENS: frozenset[str] = frozenset({
+    "add", "the", "and", "for", "with", "that", "from", "this", "into", "make",
+    "all", "new", "use", "uses", "via", "when", "should", "must", "have", "has",
+    "test", "tests", "import", "imports",
+    # Project-specific words that match many chunks (would over-boost):
+    "client", "request", "response",
+})
+
+# Distance threshold below which the vector top-1 is "very confident" — skip rerank.
+# MiniLM cosine: <0.3 is a hard match, 0.3–0.5 is good, >0.5 is loose.
+RERANK_SKIP_THRESHOLD = 0.40
 
 
 @dataclass
@@ -43,11 +60,13 @@ class RetrievedChunk:
 
 # ---------------------------------------------------------- vector retrieval
 
-def _vector_search(query: str, n: int) -> list[RetrievedChunk]:
+def _vector_search(query: str, n: int, include_tests: bool = False) -> list[RetrievedChunk]:
     coll = get_chroma_collection(reset=False)
+    where = None if include_tests else {"is_test": False}
     res = coll.query(
         query_texts=[query],
         n_results=n,
+        where=where,
         include=["metadatas", "distances", "documents"],
     )
     out: list[RetrievedChunk] = []
@@ -171,20 +190,113 @@ def _extract_json(text: str) -> object:
     return None
 
 
+# --------------------------------------------------- keyword/symbol boost
+
+def _keyword_supplement(
+    query: str,
+    seen_ids: set[str],
+    include_tests: bool = False,
+    max_supplement: int = 3,
+) -> list[RetrievedChunk]:
+    """Find chunks whose file-name or symbol-name appears as a literal token in
+    the query but were not retrieved by vector search.
+
+    Fixes a real failure mode: queries like "add a cache touching cookies,
+    decoders, models" name files explicitly that semantic similarity misses.
+    """
+    tokens = {
+        t.lower()
+        for t in re.findall(r"[a-zA-Z_][a-zA-Z_0-9]{3,}", query)
+    } - _STOPWORD_TOKENS
+    if not tokens:
+        return []
+
+    coll = get_chroma_collection(reset=False)
+    where = None if include_tests else {"is_test": False}
+    data = coll.get(where=where, include=["metadatas", "documents"])
+
+    matches: list[tuple[int, RetrievedChunk]] = []
+    for cid, meta, doc in zip(data["ids"], data["metadatas"], data["documents"]):
+        if cid in seen_ids:
+            continue
+        # Compute token-match score against the file's basename and the symbol name.
+        file_base = meta["file"].lower().split("/")[-1].split(".")[0]
+        name_lc = (meta["name"] or "").lower()
+        score = 0
+        for t in tokens:
+            if t == name_lc or t == file_base:
+                score += 2          # exact match weighs more
+            elif t in name_lc or t in file_base:
+                score += 1
+        if score > 0:
+            matches.append((
+                score,
+                RetrievedChunk(
+                    chunk_id=cid,
+                    file=meta["file"],
+                    kind=meta["kind"],
+                    name=meta["name"],
+                    parent=(meta.get("parent") or None),
+                    start_line=int(meta["start_line"]),
+                    end_line=int(meta["end_line"]),
+                    score=999.0,           # vector distance unknown — flag with high value
+                    rerank_score=None,
+                    text=doc,
+                ),
+            ))
+
+    matches.sort(key=lambda x: -x[0])
+    return [c for _, c in matches[:max_supplement]]
+
+
 # -------------------------------------------------------------------- public
 
-def top_k(query: str, k: int = 5, n_candidates: int = 20, rerank: bool = True) -> list[RetrievedChunk]:
+def top_k(
+    query: str,
+    k: int = 5,
+    n_candidates: int = 20,
+    rerank: bool = True,
+    keyword_boost: bool = True,
+    include_tests: bool = False,
+) -> list[RetrievedChunk]:
     """Retrieve the top-K most relevant chunks for `query`.
 
-    Args:
-        query: natural-language task description.
-        k: number of chunks to return after rerank.
-        n_candidates: pull this many from the vector store before reranking.
-        rerank: if False, skip the LLM rerank and return vector-search top-K.
+    Pipeline:
+      1. Vector search returns `n_candidates` chunks. By default tests are excluded
+         (codegen wants source). The agent's impossible-task detector will call
+         this with include_tests=True to look up contradicting test cases.
+      2. If `keyword_boost`, supplement with chunks whose file/name matches a
+         literal token in the query (catches lexical mentions vector search misses).
+      3. If `rerank` AND vector top-1 distance > RERANK_SKIP_THRESHOLD, run the
+         Groq rerank. Otherwise skip — vector is already confident, rerank just
+         adds latency without changing the order much.
+
+    Returns top-K. Logs the decision (rerank applied? boost added items?) to stderr
+    so the agent's snapshot can attribute retrieval cost.
     """
-    candidates = _vector_search(query, n_candidates)
-    if rerank:
+    candidates = _vector_search(query, n_candidates, include_tests=include_tests)
+
+    if keyword_boost:
+        seen = {c.chunk_id for c in candidates}
+        boosted = _keyword_supplement(query, seen, include_tests=include_tests)
+        if boosted:
+            print(
+                f"  [retriever] keyword-boosted {len(boosted)} chunk(s): "
+                f"{[c.short_label() for c in boosted]}",
+                file=sys.stderr,
+            )
+            candidates = boosted + candidates
+
+    confident = bool(candidates) and candidates[0].score < RERANK_SKIP_THRESHOLD
+    if rerank and not confident:
         candidates = _rerank(query, candidates)
+    elif rerank and confident:
+        print(
+            f"  [retriever] vector top-1 distance {candidates[0].score:.3f} "
+            f"< {RERANK_SKIP_THRESHOLD} — skipping rerank",
+            file=sys.stderr,
+        )
+
     return candidates[:k]
 
 

@@ -21,10 +21,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+# Silence ChromaDB's "Failed to send telemetry event" warnings (they fail by design
+# in our environment because their telemetry SDK has an arity bug; they're harmless).
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 
 import chromadb
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
@@ -47,6 +52,7 @@ class Chunk:
     start_line: int
     end_line: int
     text: str
+    is_test: bool = False   # True for chunks under tests/ — used by impossible-task detection
 
 
 # ----------------------------------------------------------------- chunker
@@ -182,9 +188,13 @@ def collect_chunks(include_tests: bool = False) -> list[Chunk]:
 
     all_chunks: list[Chunk] = []
     for root, prefix in roots:
+        is_test = (prefix == "tests")
         for path in sorted(root.rglob("*.py")):
             rel = f"{prefix}/{path.relative_to(root).as_posix()}"
-            all_chunks.extend(chunk_file(rel, path))
+            for c in chunk_file(rel, path):
+                if is_test:
+                    c.is_test = True
+                all_chunks.append(c)
     return all_chunks
 
 
@@ -229,6 +239,7 @@ def index(reset: bool = True, include_tests: bool = False) -> int:
                     "parent": c.parent or "",
                     "start_line": c.start_line,
                     "end_line": c.end_line,
+                    "is_test": c.is_test,
                 }
                 for c in batch
             ],
