@@ -66,11 +66,13 @@ Everything below serves that demo.
 
 | # | Decision | Rationale |
 |---|----------|-----------|
-| 1 | **4 providers, no Ollama** (Gemini, Groq, DeepSeek, Cerebras) | Rubric needs 4+ providers for 5/5 on Multi-LLM. All free APIs. |
+| 1 | **4 providers, no Ollama** (Gemini, Groq, OpenRouter, Cerebras) | Rubric needs 4+ providers for 5/5 on Multi-LLM. All free APIs. DeepSeek killed its free tier in 2025; replaced with OpenRouter (single key → many free models). |
 | 2 | **Discoverable verifier registry** | Rubric Agent Architecture 5/5 requires "tool registry discoverable, not hardcoded". Lets us add a 4th verifier in <30s on stage. |
 | 3 | **Versioned state snapshots** per iteration written to `state_snapshots/` | Rubric: "state management versioned". Also doubles as observability log + replay tool. |
-| 4 | **OpenAI-compatible client** for DeepSeek + Cerebras | Both expose OpenAI schema → one SDK (`openai`), four base URLs. Less code, less bugs. |
+| 4 | **OpenAI-compatible client** for Groq, OpenRouter, Cerebras | All three expose OpenAI schema → one SDK (`openai`), three `base_url`s. Drops the `groq` SDK dep. Only Gemini needs its own client. |
 | 5 | **AST-based chunking** for httpx | Function/class boundaries beat fixed-line windows for code retrieval. Measured below. |
+| 6 | **OpenRouter model fallback chain** | Free OpenRouter models get rate-limited *upstream* by their underlying provider (e.g., Venice). Probe confirmed `qwen3-coder:free` was 429'd while `gpt-oss-120b:free` worked. The gateway tries qwen3-coder → gpt-oss-120b → hermes-3-llama-405b in order. |
+| 7 | **Python 3.12** (was 3.11 in Master Prompt) | Only 3.10 and 3.12 installed on dev machine. All deps support 3.12. Reviewer's setup script will pin `python>=3.10`. |
 
 ---
 
@@ -78,8 +80,8 @@ Everything below serves that demo.
 
 | Provider | Model | Role | Why it's not used elsewhere |
 |----------|-------|------|------------------------------|
-| **Gemini** | `gemini-2.0-flash` | Code generation (primary), LLM-as-reviewer | High quality, free 1500 req/day. **Never** for parsing — that's the documented anti-pattern. |
-| **DeepSeek** | `deepseek-chat` | Code generation (shadow + fallback) | Strong code model, free credits. Shadow runs satisfy "shadow testing present" (rubric 5/5 Multi-LLM). |
+| **Gemini** | `gemini-3-flash-preview` | Code generation (primary), LLM-as-reviewer | High quality, free tier. **Never** for parsing — that's the documented anti-pattern. |
+| **OpenRouter** | `qwen/qwen3-coder:free` → `openai/gpt-oss-120b:free` → `nousresearch/hermes-3-llama-3.1-405b:free` | Code generation (shadow + Gemini fallback) | Free tier on selected open-weight models. Shadow runs satisfy "shadow testing present" (rubric 5/5 Multi-LLM). Multi-model chain because individual free models get upstream-rate-limited. |
 | **Groq** | `llama-3.1-8b-instant` | Chunk re-ranking, error parsing, test-failure analysis, impossible-task detection | 14400 req/day free, fast. Cheap by design. |
 | **Cerebras** | `llama3.1-8b` | Fallback for any Groq task on rate-limit; primary for "summarize iteration state" snapshot writer | Sub-second inference. Provides true provider-redundancy for the Loom failure-recovery scene. |
 
