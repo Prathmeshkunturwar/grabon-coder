@@ -24,47 +24,83 @@ from .registry import Layer, VerificationContext, VerifierResult, verifier
 
 
 _REVIEWER_SYSTEM = """You are a senior Python engineer doing a code review.
-You receive a TASK description and a DIFF (or full new file content).
-Judge ONLY: correctness, hallucinated imports, security, conventions.
-Do NOT comment on style preferences that don't affect correctness.
+Judge ONLY correctness, hallucinated imports, security, and convention violations.
+Skip style preferences that don't affect correctness.
 
-Respond in EXACTLY this JSON shape (no prose, no markdown fences):
-{
-  "verdict": "APPROVE" | "NEEDS_CHANGES" | "BLOCK",
-  "blocking": true | false,
-  "summary": "<one short sentence>",
-  "findings": [
-    {"severity": "info"|"warning"|"error", "file": "...", "line": <int|null>, "message": "..."}
-  ]
-}
+Output budget is tight. Follow these limits strictly:
+- summary: <= 100 characters
+- findings: AT MOST 3 entries, each message <= 120 characters
+- No prose outside the JSON. No markdown fences. No reasoning prefix.
+
+Schema:
+{"verdict": "APPROVE"|"NEEDS_CHANGES"|"BLOCK", "blocking": true|false,
+ "summary": "...", "findings": [{"severity": "info"|"warning"|"error",
+ "file": "...", "line": <int|null>, "message": "..."}]}
 
 Rules:
-- "BLOCK" when the diff is broken, hallucinates symbols, or introduces a security flaw.
-  Set blocking=true.
-- "NEEDS_CHANGES" when there are real problems but the patch is salvageable
-  (e.g., missing edge case, wrong error type). Set blocking=true.
-- "APPROVE" when the diff sensibly addresses the task without obvious bugs.
-  Set blocking=false. Optional findings allowed for info-level notes."""
+- BLOCK: diff is broken, hallucinates symbols, or has a security flaw. blocking=true.
+- NEEDS_CHANGES: real problems but patch is salvageable. blocking=true.
+- APPROVE: sensibly addresses the task with no obvious bugs. blocking=false."""
 
 
 def _extract_json(text: str) -> dict | None:
-    """Reviewer responses sometimes arrive in ```json fences even with json_mode."""
+    """Best-effort JSON-object extraction from model output.
+
+    Handles every observed failure mode:
+      1. Plain valid JSON  -> json.loads works directly.
+      2. Markdown fences   -> ```json ... ``` stripped.
+      3. Prose around JSON -> walk for the FIRST balanced {...} block.
+      4. Truncated trailing -> tolerated; whatever balanced object we find wins.
+    """
     text = text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
+
+    # Fast path: the whole thing is one JSON object.
     try:
         obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
+        if isinstance(obj, dict):
+            return obj
     except json.JSONDecodeError:
-        first = text.find("{")
-        last = text.rfind("}")
-        if first != -1 and last > first:
-            try:
-                obj = json.loads(text[first : last + 1])
-                return obj if isinstance(obj, dict) else None
-            except json.JSONDecodeError:
-                return None
+        pass
+
+    # Slow path: scan for the first balanced {...} substring.
+    # This is robust to leading reasoning / trailing prose, AND only walks
+    # forward so it stops at the first complete object rather than guessing
+    # with the final `}` (which can belong to a nested or quoted brace).
+    depth = 0
+    start = -1
+    in_string = False
+    escape = False
+    for i, ch in enumerate(text):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start != -1:
+                candidate = text[start : i + 1]
+                try:
+                    obj = json.loads(candidate)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    # try the next candidate, in case this one was malformed
+                    start = -1
+                    continue
     return None
 
 
@@ -89,7 +125,10 @@ def llm_review(ctx: VerificationContext) -> VerifierResult:
                 {"role": "system", "content": _REVIEWER_SYSTEM},
                 {"role": "user", "content": user_prompt},
             ],
-            max_tokens=1024,
+            # 2048 because the reviewer can legitimately return 5-8 findings
+            # plus a summary; observed truncation at 1024 on dirty samples that
+            # produced valid JSON otherwise.
+            max_tokens=2048,
             temperature=0.0,
             json_mode=True,
         )
@@ -101,10 +140,15 @@ def llm_review(ctx: VerificationContext) -> VerifierResult:
 
     data = _extract_json(result.text)
     if data is None:
+        # Diagnostic: include provider, length, and TAIL of text (truncation
+        # always shows up at the end, not the start). The 600-char head was
+        # always parseable; we need to see where the JSON actually breaks.
+        tail = result.text[-200:] if len(result.text) > 200 else result.text
         return VerifierResult(
             name="llm_reviewer", layer=Layer.REVIEW.value, passed=False,
-            note="reviewer returned non-JSON; failing closed",
-            raw_output=result.text[:600],
+            note=(f"non-JSON from {result.provider}/{result.model} "
+                  f"(len={len(result.text)}); failing closed"),
+            raw_output=f"... TAIL: {tail!r}",
         )
 
     verdict = str(data.get("verdict", "BLOCK")).upper()
@@ -114,7 +158,10 @@ def llm_review(ctx: VerificationContext) -> VerifierResult:
     if not isinstance(findings, list):
         findings = []
 
-    passed = (verdict == "APPROVE") or not blocking
+    # BLOCK is always a hard fail regardless of blocking flag (defends against
+    # the model producing the inconsistent {"verdict":"BLOCK","blocking":false}).
+    # Otherwise trust `blocking` as the explicit gate.
+    passed = verdict != "BLOCK" and not blocking
     return VerifierResult(
         name="llm_reviewer",
         layer=Layer.REVIEW.value,

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -141,21 +142,28 @@ class LedgerEntry:
 
 
 _LEDGER: list[LedgerEntry] = []
+_LEDGER_LOCK = threading.Lock()  # Streamlit runs sessions in threads (Phase 6).
+
+
+def _append_ledger(entry: LedgerEntry) -> None:
+    with _LEDGER_LOCK:
+        _LEDGER.append(entry)
 
 
 def get_ledger() -> list[LedgerEntry]:
-    return list(_LEDGER)
+    with _LEDGER_LOCK:
+        return list(_LEDGER)
 
 
 def reset_ledger() -> None:
-    _LEDGER.clear()
+    with _LEDGER_LOCK:
+        _LEDGER.clear()
 
 
 def dump_ledger(path: str | Path) -> None:
-    Path(path).write_text(
-        json.dumps([asdict(e) for e in _LEDGER], indent=2),
-        encoding="utf-8",
-    )
+    with _LEDGER_LOCK:
+        snapshot = [asdict(e) for e in _LEDGER]
+    Path(path).write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
 
 
 # --------------------------------------------------------------- helpers
@@ -358,7 +366,7 @@ def call_llm(role: Role, messages: list[dict], **kwargs: Any) -> LLMResult:
         is_fallback = idx > 0
         try:
             result = _PROVIDER_FNS[provider](model, role, messages, **kwargs)
-            _LEDGER.append(LedgerEntry(
+            _append_ledger(LedgerEntry(
                 ts=result.ts,
                 provider=result.provider,
                 model=result.model,
@@ -372,7 +380,7 @@ def call_llm(role: Role, messages: list[dict], **kwargs: Any) -> LLMResult:
             return result
         except Exception as e:
             last_exc = e
-            _LEDGER.append(LedgerEntry(
+            _append_ledger(LedgerEntry(
                 ts=_now_iso(),
                 provider=provider.value,
                 model=model,

@@ -112,9 +112,10 @@ def _rerank(query: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk
 
     previews: list[str] = []
     for i, c in enumerate(candidates, start=1):
-        # Trim each chunk preview to ~250 chars so the rerank prompt stays small.
-        body = c.text.split("\n", 4)[-1][:250].replace("\n", " ")
-        previews.append(f"{i}. [{c.kind}] {c.file}::{c.name}  —  {body}")
+        # Trim each chunk preview to ~180 chars so 20 chunks fit comfortably
+        # in the rerank prompt (20 * 180 = 3600 chars body + headers).
+        body = c.text.split("\n", 4)[-1][:180].replace("\n", " ")
+        previews.append(f"{i}. [{c.kind}] {c.file}::{c.name}  --  {body}")
 
     user = (
         f"TASK: {query}\n\n"
@@ -129,7 +130,9 @@ def _rerank(query: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk
                 {"role": "system", "content": _RERANK_SYSTEM},
                 {"role": "user", "content": user},
             ],
-            max_tokens=400,
+            # 800 leaves headroom: a 20-item ranking is ~80 tokens, plus the
+            # `{"ranking": [...]}` envelope. 400 truncated under reasoning models.
+            max_tokens=800,
             temperature=0.0,
             json_mode=True,
         )

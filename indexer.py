@@ -21,15 +21,25 @@ from __future__ import annotations
 
 import argparse
 import ast
+import logging
 import os
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# Silence ChromaDB's "Failed to send telemetry event" warnings (they fail by design
-# in our environment because their telemetry SDK has an arity bug; they're harmless).
+# Silence ChromaDB telemetry on three orthogonal fronts because chromadb 0.5.23
+# has an arity-mismatch bug in its posthog wrapper that the env-var + Settings
+# checks don't fully suppress:
+#   1. Env var      -> some telemetry codepaths bail out early.
+#   2. Settings()    -> passed in get_chroma_collection() below.
+#   3. Logger level -> shuts up the "Failed to send telemetry event" warnings
+#                      that still leak from chromadb.telemetry.product.posthog.
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+os.environ.setdefault("CHROMA_TELEMETRY", "False")
+logging.getLogger("chromadb.telemetry").setLevel(logging.ERROR)
+logging.getLogger("chromadb.telemetry.product").setLevel(logging.ERROR)
+logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
 
 import chromadb
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
@@ -199,7 +209,15 @@ def collect_chunks(include_tests: bool = False) -> list[Chunk]:
 
 
 def get_chroma_collection(reset: bool = False):
-    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    # Settings(anonymized_telemetry=False) is the reliable kill-switch — the
+    # ANONYMIZED_TELEMETRY env var alone is buggy in 0.5.x and still emits
+    # "capture() takes 1 positional argument but 3 were given" lines on every
+    # client / collection / add event. Settings shuts it all down at the source.
+    from chromadb.config import Settings
+    client = chromadb.PersistentClient(
+        path=str(CHROMA_DIR),
+        settings=Settings(anonymized_telemetry=False),
+    )
     embed_fn = SentenceTransformerEmbeddingFunction(model_name=EMBED_MODEL)
     if reset:
         try:
