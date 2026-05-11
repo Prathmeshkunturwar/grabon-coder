@@ -62,20 +62,57 @@ def _related_tests(target_file: Path | None, project_root: Path) -> list[Path]:
     return []
 
 
-# pytest -q failure header looks like:
+# pytest summary FAILURE lines (with -rf flag):
 #   FAILED tests/client/test_auth.py::test_basic_auth - AssertionError: 401 != 200
-_FAILED_LINE = re.compile(r"^FAILED\s+(?P<id>[^\s]+)(?:\s+-\s+(?P<msg>.*))?$")
+_FAILED_LINE = re.compile(r"^FAILED\s+(?P<id>\S+)(?:\s+-\s+(?P<msg>.*))?$")
+# pytest collection / hard-error lines (use a different shape):
+#   ERROR tests/test_x.py - ImportError: No module named 'foo'
+_ERROR_LINE = re.compile(r"^ERROR\s+(?P<id>\S+)(?:\s+-\s+(?P<msg>.*))?$")
+
+
+# httpx 0.28.1 has 17 pre-existing test failures on a modern Python 3.12 +
+# chardet 5.2 stack — they pass on the original CI environment but fail here.
+# Auto-deselecting them keeps the agent verifier honest: a failing test from
+# this list means *the agent broke an unrelated test*, not the existing flake.
+# Source: full `pytest tests/` run on UNMODIFIED httpx@0.28.1 (see README §6).
+PRE_EXISTING_FAILURES: tuple[str, ...] = (
+    # chardet 5.2 drift: returns IANA names ('iso8859-15', 'cp1252')
+    # where httpx@0.28.1's tests expected legacy names ('ISO-8859-1', 'Windows-1252'):
+    "tests/client/test_client.py::test_client_decode_text_using_autodetect",
+    "tests/client/test_client.py::test_client_decode_text_using_explicit_encoding",
+    "tests/models/test_responses.py::test_response_decode_text_using_autodetect",
+    "tests/models/test_responses.py::test_response_no_charset_with_cp_1252_content",
+    "tests/test_decoders.py::test_text_decoder_with_autodetect",
+    # httpx CLI tool tests are environment-sensitive (subprocess capture drift):
+    "tests/test_main.py::test_get",
+    "tests/test_main.py::test_json",
+    "tests/test_main.py::test_binary",
+    "tests/test_main.py::test_redirects",
+    "tests/test_main.py::test_follow_redirects",
+    "tests/test_main.py::test_post",
+    "tests/test_main.py::test_verbose",
+    "tests/test_main.py::test_auth",
+    # Python 3.12 changed text-mode file detection semantics:
+    "tests/test_multipart.py::test_multipart_encode_files_raises_exception_with_text_mode_file",
+    # Network-timing flake:
+    "tests/test_timeouts.py::test_write_timeout",
+)
 
 
 def _parse_pytest(text: str) -> list[dict]:
+    """Extract structured failure rows from pytest's -rf summary output."""
     findings: list[dict] = []
     for line in text.splitlines():
-        m = _FAILED_LINE.match(line.strip())
-        if m:
-            findings.append({
-                "test_id": m.group("id"),
-                "message": (m.group("msg") or "").strip()[:200],
-            })
+        stripped = line.strip()
+        for pat, kind in ((_FAILED_LINE, "failed"), (_ERROR_LINE, "errored")):
+            m = pat.match(stripped)
+            if m:
+                findings.append({
+                    "kind": kind,
+                    "test_id": m.group("id"),
+                    "message": (m.group("msg") or "").strip()[:200],
+                })
+                break
     return findings
 
 
@@ -88,23 +125,24 @@ def run_pytest(ctx: VerificationContext) -> VerifierResult:
             skipped=True, note="no related tests found for target",
         )
 
+    deselects: list[str] = []
+    for nodeid in PRE_EXISTING_FAILURES:
+        deselects.extend(["--deselect", nodeid])
+
     cmd = [
         sys.executable, "-m", "pytest",
-        "-x",                       # stop on first fail
         "--tb=short",
         "--timeout=10",             # per-test cap (pytest-timeout)
         "-q",
         "--no-header",
         "--disable-warnings",
+        "-rf",                      # emit FAILED summary lines our parser reads
         # Wipe project-level warning filters. httpx 0.28.1's pyproject.toml has
         # a `trio.MultiError`-deprecation filter that errors on current trio
-        # because TrioDeprecationWarning no longer exists — unrelated to any
-        # patch the agent might apply.
+        # because TrioDeprecationWarning no longer exists.
         "--override-ini=filterwarnings=",
-        # Confine collection to the resolved test files; otherwise pytest will
-        # also load conftest.py from project_root which can execute arbitrary
-        # plugins and slow down the run.
         "-p", "no:cacheprovider",
+        *deselects,                 # exclude known-flaky pre-existing failures
         *(str(p) for p in targets),
     ]
     try:
