@@ -29,6 +29,9 @@ eval_runs/
 # Cloned target codebase (re-clone via setup script)
 httpx/
 
+# Personal Loom-recording script (not shipped with submission)
+DEMO.md
+
 # IDE
 .vscode/
 .idea/
